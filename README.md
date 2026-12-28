@@ -1,3 +1,1 @@
-# template
-
-This is a template for starting new 3DS libctru projects.
+Homebrew app for running Llama-architecture LLM models on a Nintendo 3DS. Inference engine based on [Andrej Karpathy's llama2.c](https://github.com/karpathy/llama2.c)

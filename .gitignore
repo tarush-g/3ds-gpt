@@ -4,7 +4,9 @@
 /reference/
 /prompts/
 AGENTS.md
-
+/.codex/
+/.aws/
+/.agents/
 # compiled objects/dependencies
 *.o
 *.d
@@ -30,7 +32,7 @@ venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
-*.Zone.Identifier
+*Zone.Identifier
 .vscode/
 *~
 
