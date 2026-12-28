@@ -1,0 +1,36 @@
+# directories/codex stuff
+/build/
+/out/
+/reference/
+/prompts/
+AGENTS.md
+
+# compiled objects/dependencies
+*.o
+*.d
+*.elf
+*.map
+
+# 3ds build artifacts
+*.3dsx
+*.cia
+*.3ds
+*.smdh
+
+# local model/tokenizer files
+/models/*
+!/models/.gitkeep
+stories*.bin
+tok512.bin
+tokenizer.bin
+
+# etc
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.Zone.Identifier
+.vscode/
+*~
+
