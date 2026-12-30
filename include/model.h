@@ -7,6 +7,7 @@
 // ----------------------------------------------------------------------------
 // Transformer model
 
+
 typedef struct {
     int dim; // transformer dimension
     int hidden_dim; // for ffn layers
@@ -62,6 +63,12 @@ typedef struct {
     // kv cache
     float* key_cache;   // (layer, seq_len, dim)
     float* value_cache; // (layer, seq_len, dim)
+
+    // RoPE cache
+    float* rope_freq;
+    float* rope_cos;
+    float* rope_sin;
+
 } RunState;
 
 typedef struct {

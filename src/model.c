@@ -29,6 +29,29 @@ static bool malloc_run_state(RunState* s, Config* p) {
     s->logits = calloc(p->vocab_size, sizeof(float));
     s->key_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
     s->value_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
+
+    // Initialize RoPE cache
+    const int head_size = p->dim / p->n_heads;
+    const int half_head = head_size / 2;
+
+    s->rope_freq = malloc(half_head * sizeof(float));
+    s->rope_cos  = malloc(half_head * sizeof(float));
+    s->rope_sin  = malloc(half_head * sizeof(float));
+
+    if (!s->rope_freq || !s->rope_cos || !s->rope_sin) {
+        fprintf(stderr, "Failed to allocate RoPE cache\n");
+        exit(EXIT_FAILURE);
+    }
+
+    // Precompute RoPE frequencies
+    for (int i = 0; i < half_head; i++) {
+
+        s->rope_freq[i] = 1.0f / powf(
+            10000.0f,
+            (2 * i) / (float)head_size
+        );
+    }
+
     // ensure all mallocs went fine
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
      || !s->k || !s->v || !s->att || !s->logits || !s->key_cache
@@ -55,6 +78,10 @@ static void free_run_state(RunState* s) {
     free(s->logits);
     free(s->key_cache);
     free(s->value_cache);
+
+    free(s->rope_freq);
+    free(s->rope_cos);
+    free(s->rope_sin);
 }
 
 /* initialize `n` x quantized tensor (with `size_each` elements), starting from memory pointed at *ptr */
@@ -190,139 +217,279 @@ void free_transformer(Transformer* t) {
 
 float* forward(Transformer* transformer, int token, int pos) {
 
-    // a few convenience variables
+    // Convenience variables
     Config* p = &transformer->config;
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
-    float *x = s->x;
-    int dim = p->dim;
-    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
-    int kv_mul = p->n_heads / p->n_kv_heads; // integer multiplier of the kv sharing in multiquery
-    int hidden_dim =  p->hidden_dim;
-    int head_size = dim / p->n_heads;
 
-    // copy the token embedding into x
-    memcpy(x, w->token_embedding_table + token*dim, dim * sizeof(float));
+    float* x = s->x;
 
-    // forward all the layers
-    for(int l = 0; l < p->n_layers; l++) {
+    const int dim = p->dim;
+    const int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+    const int kv_mul = p->n_heads / p->n_kv_heads;
+    const int hidden_dim = p->hidden_dim;
+    const int head_size = dim / p->n_heads;
+    const int half_head = head_size / 2;
 
-        // attention rmsnorm
-        rmsnorm(s->xb, x, w->rms_att_weight + l*dim, dim);
+    // Precompute attention normalization denominator
+    const float att_scale = sqrtf((float)head_size);
 
-        // qkv matmuls for this position
+    // Copy the token embedding into x
+    memcpy(x, w->token_embedding_table + token * dim,
+           dim * sizeof(float));
+
+    // Cache RoPE pointers
+    const float* rope_freq = s->rope_freq;
+    float* rope_cos = s->rope_cos;
+    float* rope_sin = s->rope_sin;
+
+    // Calculate RoPE rotations once per token
+    for (int i = 0; i < half_head; i++) {
+
+        float angle = pos * rope_freq[i];
+
+        rope_cos[i] = cosf(angle);
+        rope_sin[i] = sinf(angle);
+    }
+
+    // Forward all transformer layers
+    for (int l = 0; l < p->n_layers; l++) {
+
+        // Attention RMSNorm
+        rmsnorm(
+            s->xb,
+            x,
+            w->rms_att_weight + l * dim,
+            dim
+        );
+
+        // QKV matrix multiplications
         quantize(&s->xq, s->xb, dim);
+
         matmul(s->q, &s->xq, w->wq + l, dim, dim);
         matmul(s->k, &s->xq, w->wk + l, dim, kv_dim);
         matmul(s->v, &s->xq, w->wv + l, dim, kv_dim);
 
-        // RoPE relative positional encoding: complex-valued rotate q and k in each head
-        for (int i = 0; i < dim; i+=2) {
-            int head_dim = i % head_size;
-            float freq = 1.0f / powf(10000.0f, head_dim / (float)head_size);
-            float val = pos * freq;
-            float fcr = cosf(val);
-            float fci = sinf(val);
-            int rotn = i < kv_dim ? 2 : 1; // how many vectors? 2 = q & k, 1 = q only
-            for (int v = 0; v < rotn; v++) {
-                float* vec = v == 0 ? s->q : s->k; // the vector to rotate (query or key)
-                float v0 = vec[i];
-                float v1 = vec[i+1];
-                vec[i]   = v0 * fcr - v1 * fci;
-                vec[i+1] = v0 * fci + v1 * fcr;
+        // ------------------------------------------------
+        // Optimized RoPE positional encoding
+        // ------------------------------------------------
+
+        // Rotate query heads
+        for (int h = 0; h < p->n_heads; h++) {
+
+            float* q = s->q + h * head_size;
+
+            for (int i = 0; i < half_head; i++) {
+
+                const float fcr = rope_cos[i];
+                const float fci = rope_sin[i];
+
+                const float q0 = q[0];
+                const float q1 = q[1];
+
+                q[0] = q0 * fcr - q1 * fci;
+                q[1] = q0 * fci + q1 * fcr;
+
+                q += 2;
             }
         }
 
-        // save key,value at this time step (pos) to our kv cache
-        int loff = l * p->seq_len * kv_dim; // kv cache layer offset for convenience
-        float* key_cache_row = s->key_cache + loff + pos * kv_dim;
-        float* value_cache_row = s->value_cache + loff + pos * kv_dim;
-        memcpy(key_cache_row, s->k, kv_dim * sizeof(*key_cache_row));
-        memcpy(value_cache_row, s->v, kv_dim * sizeof(*value_cache_row));
+        // Rotate key heads
+        for (int h = 0; h < p->n_kv_heads; h++) {
 
-        // multihead attention. iterate over all heads
-        int h;
-        for (h = 0; h < p->n_heads; h++) {
-            // get the query vector for this head
-            float* q = s->q + h * head_size;
-            // attention scores for this head
+            float* k = s->k + h * head_size;
+
+            for (int i = 0; i < half_head; i++) {
+
+                const float fcr = rope_cos[i];
+                const float fci = rope_sin[i];
+
+                const float k0 = k[0];
+                const float k1 = k[1];
+
+                k[0] = k0 * fcr - k1 * fci;
+                k[1] = k0 * fci + k1 * fcr;
+
+                k += 2;
+            }
+        }
+
+        // ------------------------------------------------
+        // KV cache
+        // ------------------------------------------------
+
+        const int loff = l * p->seq_len * kv_dim;
+
+        float* key_cache_layer = s->key_cache + loff;
+        float* value_cache_layer = s->value_cache + loff;
+
+        float* key_cache_row = key_cache_layer + pos * kv_dim;
+        float* value_cache_row = value_cache_layer + pos * kv_dim;
+
+        memcpy(
+            key_cache_row,
+            s->k,
+            kv_dim * sizeof(float)
+        );
+
+        memcpy(
+            value_cache_row,
+            s->v,
+            kv_dim * sizeof(float)
+        );
+
+        // ------------------------------------------------
+        // Multi-head attention
+        // ------------------------------------------------
+
+        for (int h = 0; h < p->n_heads; h++) {
+
+            // Query vector for this head
+            const float* q = s->q + h * head_size;
+
+            // Attention scores
             float* att = s->att + h * p->seq_len;
-            // iterate over all timesteps, including the current one
+
+            // Calculate shared KV head offset once
+            const int kv_offset = (h / kv_mul) * head_size;
+
+            const float* key_head =
+                key_cache_layer + kv_offset;
+
+            const float* value_head =
+                value_cache_layer + kv_offset;
+
+            // Calculate attention scores
             for (int t = 0; t <= pos; t++) {
-                // get the key vector for this head and at this timestep
-                float* k = s->key_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                // calculate the attention score as the dot product of q and k
+
+                const float* k = key_head + t * kv_dim;
+
                 float score = 0.0f;
+
                 for (int i = 0; i < head_size; i++) {
                     score += q[i] * k[i];
                 }
-                score /= sqrtf(head_size);
-                // save the score to the attention buffer
-                att[t] = score;
+
+                att[t] = score / att_scale;
             }
 
-            // softmax the scores to get attention weights, from 0..pos inclusively
+            // Normalize attention scores
             softmax(att, pos + 1);
 
-            // weighted sum of the values, store back into xb
+            // Weighted sum of values
             float* xb = s->xb + h * head_size;
+
             memset(xb, 0, head_size * sizeof(float));
+
             for (int t = 0; t <= pos; t++) {
-                // get the value vector for this head and at this timestep
-                float* v = s->value_cache + loff + t * kv_dim + (h / kv_mul) * head_size;
-                // get the attention weight for this timestep
-                float a = att[t];
-                // accumulate the weighted value into xb
+
+                const float* v = value_head + t * kv_dim;
+
+                const float a = att[t];
+
                 for (int i = 0; i < head_size; i++) {
                     xb[i] += a * v[i];
                 }
             }
         }
 
-        // final matmul to get the output of the attention
-        quantize(&s->xq, s->xb, dim);
-        matmul(s->xb2, &s->xq, w->wo + l, dim, dim);
+        // ------------------------------------------------
+        // Attention output projection
+        // ------------------------------------------------
 
-        // residual connection back into x
+        quantize(&s->xq, s->xb, dim);
+
+        matmul(
+            s->xb2,
+            &s->xq,
+            w->wo + l,
+            dim,
+            dim
+        );
+
+        // Residual connection
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb2[i];
         }
 
-        // ffn rmsnorm
-        rmsnorm(s->xb, x, w->rms_ffn_weight + l*dim, dim);
+        // ------------------------------------------------
+        // Feed-forward network
+        // ------------------------------------------------
 
-        // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
-        // first calculate self.w1(x) and self.w3(x)
+        // FFN RMSNorm
+        rmsnorm(
+            s->xb,
+            x,
+            w->rms_ffn_weight + l * dim,
+            dim
+        );
+
+        // Gate and up projections
         quantize(&s->xq, s->xb, dim);
-        matmul(s->hb, &s->xq, w->w1 + l, dim, hidden_dim);
-        matmul(s->hb2, &s->xq, w->w3 + l, dim, hidden_dim);
+
+        matmul(
+            s->hb,
+            &s->xq,
+            w->w1 + l,
+            dim,
+            hidden_dim
+        );
+
+        matmul(
+            s->hb2,
+            &s->xq,
+            w->w3 + l,
+            dim,
+            hidden_dim
+        );
 
         // SwiGLU non-linearity
         for (int i = 0; i < hidden_dim; i++) {
+
             float val = s->hb[i];
-            // silu(x)=x*σ(x), where σ(x) is the logistic sigmoid
-            val *= (1.0f / (1.0f + expf(-val)));
-            // elementwise multiply with w3(x)
+
+            // SiLU activation
+            val *= 1.0f / (1.0f + expf(-val));
+
+            // Elementwise multiplication
             val *= s->hb2[i];
+
             s->hb[i] = val;
         }
 
-        // final matmul to get the output of the ffn
+        // FFN down projection
         quantize(&s->hq, s->hb, hidden_dim);
-        matmul(s->xb, &s->hq, w->w2 + l, hidden_dim, dim);
 
-        // residual connection
+        matmul(
+            s->xb,
+            &s->hq,
+            w->w2 + l,
+            hidden_dim,
+            dim
+        );
+
+        // Residual connection
         for (int i = 0; i < dim; i++) {
             x[i] += s->xb[i];
         }
     }
 
-    // final rmsnorm
+    // ------------------------------------------------
+    // Final normalization and classifier
+    // ------------------------------------------------
+
     rmsnorm(x, x, w->rms_final_weight, dim);
 
-    // classifier into logits
     quantize(&s->xq, x, dim);
-    matmul(s->logits, &s->xq, w->wcls, dim, p->vocab_size);
+
+    matmul(
+        s->logits,
+        &s->xq,
+        w->wcls,
+        dim,
+        p->vocab_size
+    );
+
     return s->logits;
 }
 

@@ -4,6 +4,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 
 static inline uint32_t load4_int8(const int8_t* ptr) {
     uint32_t value;
@@ -70,31 +71,99 @@ void dequantize(QuantizedTensor *qx, float* x, int n) {
     }
 }
 
-void quantize(QuantizedTensor *qx, float* x, int n) {
-    int num_groups = n / GS;
-    float Q_MAX = 127.0f;
 
-    for (int group = 0; group < num_groups; group++) {
+void quantize(QuantizedTensor* qx, float* x, int n) {
 
-        // find the max absolute value in the current group
-        float wmax = 0.0;
-        for (int i = 0; i < GS; i++) {
-            float val = fabsf(x[group * GS + i]);
-            if (val > wmax) {
-                wmax = val;
+    const int gs = GS;
+
+    const int groups = n / gs;
+    const float inv_qmax = 1.0f / 127.0f;
+
+    int8_t* q = qx->q;
+    float* s = qx->s;
+
+    for (int g = 0; g < groups; g++) {
+
+        float max0 = 0.0f;
+        float max1 = 0.0f;
+        float max2 = 0.0f;
+        float max3 = 0.0f;
+
+        int i = 0;
+
+        // Find maximum absolute value
+        for (; i + 3 < gs; i += 4) {
+
+            float a = fabsf(x[i]);
+            float b = fabsf(x[i + 1]);
+            float c = fabsf(x[i + 2]);
+            float d = fabsf(x[i + 3]);
+
+            if (a > max0) max0 = a;
+            if (b > max1) max1 = b;
+            if (c > max2) max2 = c;
+            if (d > max3) max3 = d;
+        }
+
+        // Reduce maximum accumulators
+        float m0 = max0 > max1 ? max0 : max1;
+        float m1 = max2 > max3 ? max2 : max3;
+
+        float wmax = m0 > m1 ? m0 : m1;
+
+        // Handle remaining elements
+        for (; i < gs; i++) {
+            float val = fabsf(x[i]);
+            if (val > wmax) wmax = val;
+        }
+
+        // Calculate scale
+        float scale = wmax * inv_qmax;
+        *s++ = scale;
+
+        // Handle zero-valued groups
+        if (scale == 0.0f) {
+            memset(q, 0, gs);
+            x += gs;
+            q += gs;
+            continue;
+        }
+
+        // One division per group
+        float inv_scale = 127.0f / wmax;
+
+        // Handle exceptionally small values
+        if (!isfinite(inv_scale)) {
+            for (int k = 0; k < gs; k++) {
+                float v = x[k] / scale;
+                v = fminf(127.0f, fmaxf(-127.0f, v));
+                q[k] = (int8_t)roundf(v);
             }
+
+            x += gs;
+            q += gs;
+            continue;
         }
 
-        // calculate and write the scaling factor
-        float scale = wmax / Q_MAX;
-        qx->s[group] = scale;
+        // Quantize four activations at a time
+        i = 0;
 
-        // calculate and write the quantized values
-        for (int i = 0; i < GS; i++) {
-            float quant_value = x[group * GS + i] / scale; // scale
-            int8_t quantized = (int8_t) roundf(quant_value); // round and clamp
-            qx->q[group * GS + i] = quantized;
+        for (; i + 3 < gs; i += 4) {
+
+            q[i]     = (int8_t)roundf(x[i]     * inv_scale);
+            q[i + 1] = (int8_t)roundf(x[i + 1] * inv_scale);
+            q[i + 2] = (int8_t)roundf(x[i + 2] * inv_scale);
+            q[i + 3] = (int8_t)roundf(x[i + 3] * inv_scale);
         }
+
+        // Handle remaining elements
+        for (; i < gs; i++) {
+            q[i] = (int8_t)roundf(x[i] * inv_scale);
+        }
+
+        // Advance pointers
+        x += gs;
+        q += gs;
     }
 }
 
