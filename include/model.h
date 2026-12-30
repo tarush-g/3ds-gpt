@@ -64,8 +64,7 @@ typedef struct {
     float* key_cache;   // (layer, seq_len, dim)
     float* value_cache; // (layer, seq_len, dim)
 
-    // RoPE cache
-    float* rope_freq;
+    // RoPE tables (seq_len, head_size / 2)
     float* rope_cos;
     float* rope_sin;
 

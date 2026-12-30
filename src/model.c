@@ -13,6 +13,12 @@
 int GS = 0; // group size global for quantization of the weights
 
 static bool malloc_run_state(RunState* s, Config* p) {
+    if (p->n_heads <= 0 || p->seq_len <= 0) return false;
+    const int head_size = p->dim / p->n_heads;
+    if (head_size <= 0 || head_size % 2) return false;
+    const int half_head = head_size / 2;
+    if ((size_t)p->seq_len > SIZE_MAX / sizeof(float) / half_head) return false;
+
     // we calloc instead of malloc to keep valgrind happy
     int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
     s->x = calloc(p->dim, sizeof(float));
@@ -30,33 +36,26 @@ static bool malloc_run_state(RunState* s, Config* p) {
     s->key_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
     s->value_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
 
-    // Initialize RoPE cache
-    const int head_size = p->dim / p->n_heads;
-    const int half_head = head_size / 2;
-
-    s->rope_freq = malloc(half_head * sizeof(float));
-    s->rope_cos  = malloc(half_head * sizeof(float));
-    s->rope_sin  = malloc(half_head * sizeof(float));
-
-    if (!s->rope_freq || !s->rope_cos || !s->rope_sin) {
-        fprintf(stderr, "Failed to allocate RoPE cache\n");
-        exit(EXIT_FAILURE);
-    }
-
-    // Precompute RoPE frequencies
-    for (int i = 0; i < half_head; i++) {
-
-        s->rope_freq[i] = 1.0f / powf(
-            10000.0f,
-            (2 * i) / (float)head_size
-        );
-    }
+    const size_t rope_bytes = (size_t)p->seq_len * half_head * sizeof(float);
+    s->rope_cos = malloc(rope_bytes);
+    s->rope_sin = malloc(rope_bytes);
 
     // ensure all mallocs went fine
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
      || !s->k || !s->v || !s->att || !s->logits || !s->key_cache
-     || !s->value_cache || !s->xq.q || !s->xq.s || !s->hq.q || !s->hq.s) {
+     || !s->value_cache || !s->xq.q || !s->xq.s || !s->hq.q || !s->hq.s
+     || !s->rope_cos || !s->rope_sin) {
         return false;
+    }
+    // Precompute each RoPE frequency once for all positions.
+    for (int i = 0; i < half_head; i++) {
+        const float freq = 1.0f / powf(10000.0f, (2 * i) / (float)head_size);
+        for (int pos = 0; pos < p->seq_len; pos++) {
+            const float angle = pos * freq;
+            const size_t offset = (size_t)pos * half_head + i;
+            s->rope_cos[offset] = cosf(angle);
+            s->rope_sin[offset] = sinf(angle);
+        }
     }
     return true;
 }
@@ -79,7 +78,6 @@ static void free_run_state(RunState* s) {
     free(s->key_cache);
     free(s->value_cache);
 
-    free(s->rope_freq);
     free(s->rope_cos);
     free(s->rope_sin);
 }
@@ -222,6 +220,8 @@ float* forward(Transformer* transformer, int token, int pos) {
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
 
+    if (pos < 0 || pos >= p->seq_len) return NULL;
+
     float* x = s->x;
 
     const int dim = p->dim;
@@ -238,19 +238,8 @@ float* forward(Transformer* transformer, int token, int pos) {
     memcpy(x, w->token_embedding_table + token * dim,
            dim * sizeof(float));
 
-    // Cache RoPE pointers
-    const float* rope_freq = s->rope_freq;
-    float* rope_cos = s->rope_cos;
-    float* rope_sin = s->rope_sin;
-
-    // Calculate RoPE rotations once per token
-    for (int i = 0; i < half_head; i++) {
-
-        float angle = pos * rope_freq[i];
-
-        rope_cos[i] = cosf(angle);
-        rope_sin[i] = sinf(angle);
-    }
+    const float* rope_cos = s->rope_cos + (size_t)pos * half_head;
+    const float* rope_sin = s->rope_sin + (size_t)pos * half_head;
 
     // Forward all transformer layers
     for (int l = 0; l < p->n_layers; l++) {
