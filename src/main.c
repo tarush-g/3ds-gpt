@@ -79,10 +79,20 @@ static bool generate(Transformer *transformer, Tokenizer *tokenizer, Sampler *sa
     return true;
 }
 
+static void new3ds_functionality() {
+    bool isNew3DS = false;
+    APT_CheckNew3DS(&isNew3DS);
+
+    if (isNew3DS) {
+        osSetSpeedupEnable(true);
+    }
+}
+
 #define MODEL_DIR "sdmc:/3ds/3ds-gpt/"
 
 int main(int argc, char* argv[])
 {
+    new3ds_functionality();
 	gfxInitDefault();
 	consoleInit(GFX_TOP, NULL);
 
