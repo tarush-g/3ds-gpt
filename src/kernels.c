@@ -1,10 +1,9 @@
+#include <stdint.h>
+#include <string.h>
 #include <math.h>
 
 #include "kernels.h"
 
-#include <stdint.h>
-#include <string.h>
-#include <math.h>
 
 static inline uint32_t load4_int8(const int8_t* ptr) {
     uint32_t value;
