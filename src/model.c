@@ -1,4 +1,4 @@
-/* Inference for Llama-2 Transformer model in pure C, int8 quantized forward pass. */
+/* Inference for Llama-2 Transformer model in pure C, INT8 and INT2 quantized forward passes. */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +12,8 @@
 // Globals
 int GS = 0; // group size global for quantization of the weights
 
-static bool malloc_run_state(RunState* s, Config* p) {
+static bool malloc_run_state(RunState* s, Config* p, bool q2)
+{
     if (p->n_heads <= 0 || p->seq_len <= 0) return false;
     const int head_size = p->dim / p->n_heads;
     if (head_size <= 0 || head_size % 2) return false;
@@ -20,21 +21,29 @@ static bool malloc_run_state(RunState* s, Config* p) {
     if ((size_t)p->seq_len > SIZE_MAX / sizeof(float) / half_head) return false;
 
     // we calloc instead of malloc to keep valgrind happy
-    int kv_dim = (p->dim * p->n_kv_heads) / p->n_heads;
+	int kv_dim = head_size * p->n_kv_heads;
+	if ((size_t)p->n_layers > SIZE_MAX / sizeof(float) / p->seq_len / kv_dim ||
+		(size_t)p->n_heads > SIZE_MAX / sizeof(float) / p->seq_len)
+		return false;
+	size_t cache_count = (size_t)p->n_layers * p->seq_len * kv_dim;
     s->x = calloc(p->dim, sizeof(float));
     s->xb = calloc(p->dim, sizeof(float));
     s->xb2 = calloc(p->dim, sizeof(float));
     s->hb = calloc(p->hidden_dim, sizeof(float));
     s->hb2 = calloc(p->hidden_dim, sizeof(float));
-    s->xq = (QuantizedTensor) { .q = calloc(p->dim, sizeof(int8_t)), .s = calloc(p->dim, sizeof(float)) };
-    s->hq = (QuantizedTensor) { .q = calloc(p->hidden_dim, sizeof(int8_t)), .s = calloc(p->hidden_dim, sizeof(float)) };
+	if (!q2)
+	{
+		s->xq = (QuantizedTensor) { .q = calloc(p->dim, sizeof(int8_t)), .s = calloc(p->dim, sizeof(float)) };
+		s->hq = (QuantizedTensor) { .q = calloc(p->hidden_dim, sizeof(int8_t)), .s = calloc(p->hidden_dim, sizeof(float)) };
+		if (!s->xq.q || !s->xq.s || !s->hq.q || !s->hq.s) return false;
+	}
     s->q = calloc(p->dim, sizeof(float));
     s->k = calloc(kv_dim, sizeof(float));
     s->v = calloc(kv_dim, sizeof(float));
-    s->att = calloc(p->n_heads * p->seq_len, sizeof(float));
+    s->att = calloc((size_t)p->n_heads * p->seq_len, sizeof(float));
     s->logits = calloc(p->vocab_size, sizeof(float));
-    s->key_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
-    s->value_cache = calloc(p->n_layers * p->seq_len * kv_dim, sizeof(float));
+    s->key_cache = calloc(cache_count, sizeof(float));
+    s->value_cache = calloc(cache_count, sizeof(float));
 
     const size_t rope_bytes = (size_t)p->seq_len * half_head * sizeof(float);
     s->rope_cos = malloc(rope_bytes);
@@ -43,7 +52,7 @@ static bool malloc_run_state(RunState* s, Config* p) {
     // ensure all mallocs went fine
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
      || !s->k || !s->v || !s->att || !s->logits || !s->key_cache
-     || !s->value_cache || !s->xq.q || !s->xq.s || !s->hq.q || !s->hq.s
+     || !s->value_cache
      || !s->rope_cos || !s->rope_sin) {
         return false;
     }
@@ -99,19 +108,59 @@ static QuantizedTensor *init_quantized_tensors(void **ptr, int n, int size_each)
     return res;
 }
 
-static bool memory_map_weights(TransformerWeights *w, Config* p, void* ptr, uint8_t shared_classifier) {
-    int head_size = p->dim / p->n_heads;
-    // first are the parameters that are kept in fp32 (the rmsnorm (1D) weights)
-    float* fptr = (float*) ptr; // cast our pointer to float*
-    w->rms_att_weight = fptr;
-    fptr += p->n_layers * p->dim;
-    w->rms_ffn_weight = fptr;
-    fptr += p->n_layers * p->dim;
-    w->rms_final_weight = fptr;
-    fptr += p->dim;
+static Q2Tensor *init_q2_tensors(uint8_t **ptr, int count, int rows, int cols)
+{
+	Q2Tensor *tensors = calloc(count, sizeof(*tensors));
+	if (!tensors) return NULL;
 
-    // now read all the quantized weights
-    ptr = (void*)fptr; // now cast the pointer back to void*
+	size_t weight_bytes = (size_t)rows * (cols / 4);
+	size_t metadata_bytes = (size_t)rows * sizeof(Q2RowMetadata);
+	for (int i = 0; i < count; i++)
+	{
+		tensors[i].q = *ptr;
+		*ptr += weight_bytes;
+		tensors[i].metadata = (Q2RowMetadata *)*ptr;
+		*ptr += metadata_bytes;
+	}
+	return tensors;
+}
+
+static bool memory_map_weights(Transformer *t, uint32_t shared_classifier, size_t bytes)
+{
+	TransformerWeights *w = &t->weights;
+	Config *p = &t->config;
+	int dim = p->dim, hidden = p->hidden_dim, layers = p->n_layers;
+	int head_size = dim / p->n_heads;
+	size_t norm_count = (size_t)layers * dim;
+	w->rms_att_weight = (float *)t->data;
+	w->rms_ffn_weight = w->rms_att_weight + norm_count;
+	w->rms_final_weight = w->rms_ffn_weight + norm_count;
+	void *ptr = w->rms_final_weight + dim;
+
+	if (t->version == 3)
+	{
+		int kv = head_size * p->n_kv_heads;
+		uint8_t *pos = ptr;
+		// Shared INT8 embedding with one scale per row. Keep it compressed.
+		w->q_tokens = calloc(1, sizeof(*w->q_tokens));
+		if (!w->q_tokens) return false;
+		w->wcls = w->q_tokens;
+		w->q_tokens->q = (int8_t *)pos;
+		pos += (size_t)p->vocab_size * dim;
+		w->q_tokens->s = (float *)pos;
+		pos += (size_t)p->vocab_size * sizeof(float);
+
+		w->q2_wq = init_q2_tensors(&pos, layers, dim, dim);
+		w->q2_wk = init_q2_tensors(&pos, layers, kv, dim);
+		w->q2_wv = init_q2_tensors(&pos, layers, kv, dim);
+		w->q2_wo = init_q2_tensors(&pos, layers, dim, dim);
+		w->q2_w1 = init_q2_tensors(&pos, layers, hidden, dim);
+		w->q2_w2 = init_q2_tensors(&pos, layers, dim, hidden);
+		w->q2_w3 = init_q2_tensors(&pos, layers, hidden, dim);
+		return w->q2_wq && w->q2_wk && w->q2_wv && w->q2_wo &&
+			w->q2_w1 && w->q2_w2 && w->q2_w3 && pos == t->data + bytes;
+	}
+
     w->q_tokens = init_quantized_tensors(&ptr, 1, p->vocab_size * p->dim);
     // dequantize token embedding table
     w->token_embedding_table = malloc(p->vocab_size * p->dim * sizeof(float));
@@ -132,7 +181,7 @@ static bool memory_map_weights(TransformerWeights *w, Config* p, void* ptr, uint
 }
 
 // Check the layout before mapping pointers into the SD card data.
-static bool valid_layout(Config *p, uint8_t shared, long bytes)
+static bool valid_layout_v2(Config *p, uint8_t shared, long bytes)
 {
 	if (p->dim <= 0 || p->hidden_dim <= 0 || p->n_layers <= 0 ||
 		p->n_heads <= 0 || p->n_kv_heads <= 0 || p->vocab_size < 259 ||
@@ -153,64 +202,137 @@ static bool valid_layout(Config *p, uint8_t shared, long bytes)
 	return bytes >= 256 + count + (norms + count / GS) * sizeof(float);
 }
 
-static bool read_checkpoint(Transformer *t, char *checkpoint)
+static bool valid_layout_v3(Config *p, uint32_t shared, uint64_t bytes)
+{
+	if (p->dim <= 0 || p->hidden_dim <= 0 || p->n_layers <= 0 ||
+		p->n_heads <= 0 || p->n_kv_heads <= 0 || p->vocab_size <= 0 ||
+		p->seq_len <= 0 || shared != 1 || p->dim % 4 || p->hidden_dim % 4 ||
+		p->dim % p->n_heads || p->n_heads % p->n_kv_heads ||
+		(p->dim / p->n_heads) % 2)
+		return false;
+
+	uint64_t dim = p->dim, hidden = p->hidden_dim, layers = p->n_layers;
+	uint64_t kv = dim / p->n_heads * p->n_kv_heads;
+	// Even row counts and widths divisible by four keep BF16 pairs aligned.
+	// Divide before multiplying so each term fits even for 32-bit INT_MAX.
+	uint64_t packed = (dim / 4) * (2 * dim + 2 * kv + 3 * hidden);
+	uint64_t rows = 3 * dim + 2 * kv + 2 * hidden;
+	uint64_t per_layer = 2 * dim * sizeof(float) + packed + rows * sizeof(Q2RowMetadata);
+	uint64_t fixed = 256 + dim * sizeof(float) + p->vocab_size * (dim + sizeof(float));
+	if (fixed > bytes || layers > (bytes - fixed) / per_layer)
+		return false;
+	return fixed + layers * per_layer == bytes;
+}
+
+static bool valid_layout(Config *p, uint32_t shared, long bytes, uint32_t version)
+{
+	if (version == 2) return valid_layout_v2(p, shared, bytes);
+	if (version == 3) return valid_layout_v3(p, shared, bytes);
+	return false;
+}
+
+static bool read_checkpoint(Transformer *t, const char *checkpoint)
 {
 	FILE *file = fopen(checkpoint, "rb");
-	if (!file) {
+	if (!file)
+	{
 		printf("Cannot open %s\n", checkpoint);
 		return false;
 	}
 
-	uint32_t magic_number;
-	int version;
-	uint8_t shared_classifier;
+	uint8_t header[256];
+	uint32_t magic, version, shared_classifier;
 	long size;
 	Config *config = &t->config;
-	if (fseek(file, 0, SEEK_END) || (size = ftell(file)) < 256 ||
+
+	// Read header
+	if (fseek(file, 0, SEEK_END) ||
+		(size = ftell(file)) < 256 ||
 		fseek(file, 0, SEEK_SET) ||
-		fread(&magic_number, sizeof(magic_number), 1, file) != 1 ||
-		magic_number != 0x616b3432 ||
-		fread(&version, sizeof(version), 1, file) != 1 || version != 2 ||
-		fread(config, sizeof(Config), 1, file) != 1 ||
-		fread(&shared_classifier, 1, 1, file) != 1 ||
-		fread(&GS, sizeof(GS), 1, file) != 1 ||
-		!valid_layout(config, shared_classifier, size)) {
-		printf("Invalid or truncated v2 checkpoint.\n");
-		fclose(file);
-		return false;
+		fread(header, 1, 256, file) != 256)
+		goto fail;
+
+	// Parse common fields
+	memcpy(&magic, header, 4);
+	memcpy(&version, header + 4, 4);
+	memcpy(config, header + 8, sizeof(Config));
+
+	if (magic != 0x616b3432 || (version != 2 && version != 3))
+		goto fail;
+
+	// Parse version-specific fields
+	if (version == 2)
+	{
+		shared_classifier = header[36];
+		memcpy(&GS, header + 37, 4);
+	}
+	else
+	{
+		memcpy(&shared_classifier, header + 36, 4);
 	}
 
-	t->data = malloc(size);
-	if (!t->data || fseek(file, 0, SEEK_SET) ||
-		fread(t->data, 1, size, file) != (size_t)size) {
-		printf("Checkpoint read or allocation failed.\n");
-		fclose(file);
-		return false;
-	}
+	// Validate layout
+	if (shared_classifier > 1 ||
+		!valid_layout(config, shared_classifier, size, version))
+		goto fail;
+
+	size_t bytes = (size_t)size - sizeof(header);
+	t->data = malloc(bytes);
+	if (!t->data || fread(t->data, 1, bytes, file) != bytes)
+		goto fail;
+
+	t->version = version;
+	if (!memory_map_weights(t, shared_classifier, bytes))
+		goto fail;
 	fclose(file);
-	return memory_map_weights(&t->weights, config, t->data + 256, shared_classifier);
+	return true;
+
+fail:
+	printf("Failed to load checkpoint.\n");
+	fclose(file);
+	return false;
 }
 
 bool build_transformer(Transformer *t, char *checkpoint_path)
 {
-	return read_checkpoint(t, checkpoint_path) && malloc_run_state(&t->state, &t->config);
+	*t = (Transformer){0};
+	if (!read_checkpoint(t, checkpoint_path))
+		goto fail;
+	if (t->version == 3 && t->config.seq_len > MAX_CONTEXT)
+		t->config.seq_len = MAX_CONTEXT;
+	if (!malloc_run_state(&t->state, &t->config, t->version == 3))
+		goto fail;
+	return true;
+
+fail:
+	free_transformer(t);
+	return false;
 }
 
-void free_transformer(Transformer* t) {
-    // free QuantizedTensors
-    if(t->weights.wcls != t->weights.q_tokens) { free(t->weights.wcls); }
-    free(t->weights.q_tokens);
-    free(t->weights.token_embedding_table);
-    free(t->weights.wq);
-    free(t->weights.wk);
-    free(t->weights.wv);
-    free(t->weights.wo);
-    free(t->weights.w1);
-    free(t->weights.w2);
-    free(t->weights.w3);
-    free(t->data);
-    // free the RunState buffers
-    free_run_state(&t->state);
+void free_transformer(Transformer* t)
+{
+	// free QuantizedTensors
+	if(t->weights.wcls != t->weights.q_tokens) { free(t->weights.wcls); }
+	free(t->weights.q_tokens);
+	free(t->weights.token_embedding_table);
+	free(t->weights.wq);
+	free(t->weights.wk);
+	free(t->weights.wv);
+	free(t->weights.wo);
+	free(t->weights.w1);
+	free(t->weights.w2);
+	free(t->weights.w3);
+	free(t->weights.q2_wq);
+	free(t->weights.q2_wk);
+	free(t->weights.q2_wv);
+	free(t->weights.q2_wo);
+	free(t->weights.q2_w1);
+	free(t->weights.q2_w2);
+	free(t->weights.q2_w3);
+	free(t->data);
+	// free the RunState buffers
+	free_run_state(&t->state);
+	*t = (Transformer){0};
 }
 
 float* forward(Transformer* transformer, int token, int pos) {
@@ -220,7 +342,8 @@ float* forward(Transformer* transformer, int token, int pos) {
     TransformerWeights* w = &transformer->weights;
     RunState* s = &transformer->state;
 
-    if (pos < 0 || pos >= p->seq_len) return NULL;
+	const bool q2 = transformer->version == 3;
+	if (pos < 0 || pos >= p->seq_len || token < 0 || token >= p->vocab_size) return NULL;
 
     float* x = s->x;
 
@@ -235,8 +358,10 @@ float* forward(Transformer* transformer, int token, int pos) {
     const float att_scale = sqrtf((float)head_size);
 
     // Copy the token embedding into x
-    memcpy(x, w->token_embedding_table + token * dim,
-           dim * sizeof(float));
+	if (q2)
+		embedding_lookup(x, w->q_tokens, token, dim);
+	else
+		memcpy(x, w->token_embedding_table + token * dim, dim * sizeof(float));
 
     const float* rope_cos = s->rope_cos + (size_t)pos * half_head;
     const float* rope_sin = s->rope_sin + (size_t)pos * half_head;
@@ -253,11 +378,19 @@ float* forward(Transformer* transformer, int token, int pos) {
         );
 
         // QKV matrix multiplications
-        quantize(&s->xq, s->xb, dim);
-
-        matmul(s->q, &s->xq, w->wq + l, dim, dim);
-        matmul(s->k, &s->xq, w->wk + l, dim, kv_dim);
-        matmul(s->v, &s->xq, w->wv + l, dim, kv_dim);
+		if (q2)
+		{
+			matmul_q2(s->q, s->xb, w->q2_wq + l, dim, dim);
+			matmul_q2(s->k, s->xb, w->q2_wk + l, dim, kv_dim);
+			matmul_q2(s->v, s->xb, w->q2_wv + l, dim, kv_dim);
+		}
+		else
+		{
+			quantize(&s->xq, s->xb, dim);
+			matmul(s->q, &s->xq, w->wq + l, dim, dim);
+			matmul(s->k, &s->xq, w->wk + l, dim, kv_dim);
+			matmul(s->v, &s->xq, w->wv + l, dim, kv_dim);
+		}
 
         // ------------------------------------------------
         // Optimized RoPE positional encoding
@@ -386,15 +519,15 @@ float* forward(Transformer* transformer, int token, int pos) {
         // Attention output projection
         // ------------------------------------------------
 
-        quantize(&s->xq, s->xb, dim);
-
-        matmul(
-            s->xb2,
-            &s->xq,
-            w->wo + l,
-            dim,
-            dim
-        );
+		if (q2)
+		{
+			matmul_q2(s->xb2, s->xb, w->q2_wo + l, dim, dim);
+		}
+		else
+		{
+			quantize(&s->xq, s->xb, dim);
+			matmul(s->xb2, &s->xq, w->wo + l, dim, dim);
+		}
 
         // Residual connection
         for (int i = 0; i < dim; i++) {
@@ -414,23 +547,17 @@ float* forward(Transformer* transformer, int token, int pos) {
         );
 
         // Gate and up projections
-        quantize(&s->xq, s->xb, dim);
-
-        matmul(
-            s->hb,
-            &s->xq,
-            w->w1 + l,
-            dim,
-            hidden_dim
-        );
-
-        matmul(
-            s->hb2,
-            &s->xq,
-            w->w3 + l,
-            dim,
-            hidden_dim
-        );
+		if (q2)
+		{
+			matmul_q2(s->hb, s->xb, w->q2_w1 + l, dim, hidden_dim);
+			matmul_q2(s->hb2, s->xb, w->q2_w3 + l, dim, hidden_dim);
+		}
+		else
+		{
+			quantize(&s->xq, s->xb, dim);
+			matmul(s->hb, &s->xq, w->w1 + l, dim, hidden_dim);
+			matmul(s->hb2, &s->xq, w->w3 + l, dim, hidden_dim);
+		}
 
         // SwiGLU non-linearity
         for (int i = 0; i < hidden_dim; i++) {
@@ -447,15 +574,15 @@ float* forward(Transformer* transformer, int token, int pos) {
         }
 
         // FFN down projection
-        quantize(&s->hq, s->hb, hidden_dim);
-
-        matmul(
-            s->xb,
-            &s->hq,
-            w->w2 + l,
-            hidden_dim,
-            dim
-        );
+		if (q2)
+		{
+			matmul_q2(s->xb, s->hb, w->q2_w2 + l, hidden_dim, dim);
+		}
+		else
+		{
+			quantize(&s->hq, s->hb, hidden_dim);
+			matmul(s->xb, &s->hq, w->w2 + l, hidden_dim, dim);
+		}
 
         // Residual connection
         for (int i = 0; i < dim; i++) {
@@ -469,15 +596,15 @@ float* forward(Transformer* transformer, int token, int pos) {
 
     rmsnorm(x, x, w->rms_final_weight, dim);
 
-    quantize(&s->xq, x, dim);
-
-    matmul(
-        s->logits,
-        &s->xq,
-        w->wcls,
-        dim,
-        p->vocab_size
-    );
+	if (q2)
+	{
+		matmul_q8_row(s->logits, x, w->wcls, dim, p->vocab_size);
+	}
+	else
+	{
+		quantize(&s->xq, x, dim);
+		matmul(s->logits, &s->xq, w->wcls, dim, p->vocab_size);
+	}
 
     return s->logits;
 }

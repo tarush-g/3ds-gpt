@@ -4,6 +4,25 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifndef MAX_CONTEXT
+#define MAX_CONTEXT 128
+#endif
+
+// INT2 weights
+
+typedef struct {
+    uint16_t small;
+    uint16_t large;
+} Q2RowMetadata;
+
+_Static_assert(sizeof(Q2RowMetadata) == 4, "Expected two BF16 magnitudes per row");
+
+typedef struct {
+    uint8_t* q;
+    Q2RowMetadata* metadata;
+} Q2Tensor;
+
+
 // ----------------------------------------------------------------------------
 // Transformer model
 
@@ -17,6 +36,8 @@ typedef struct {
     int vocab_size; // vocabulary size, usually 256 (byte-level)
     int seq_len; // max sequence length
 } Config;
+
+_Static_assert(sizeof(Config) == 28 && sizeof(int) == 4, "Expected seven 32-bit config fields");
 
 typedef struct {
     int8_t* q;    // quantized values
@@ -40,6 +61,9 @@ typedef struct {
     QuantizedTensor *w1; // (layer, hidden_dim, dim)
     QuantizedTensor *w2; // (layer, dim, hidden_dim)
     QuantizedTensor *w3; // (layer, hidden_dim, dim)
+	// V3 packed projections, in checkpoint order
+	Q2Tensor *q2_wq, *q2_wk, *q2_wv, *q2_wo;
+	Q2Tensor *q2_w1, *q2_w2, *q2_w3;
     // final rmsnorm
     float* rms_final_weight; // (dim,)
     // (optional) classifier weights for the logits, on the last layer
@@ -71,6 +95,7 @@ typedef struct {
 } RunState;
 
 typedef struct {
+	uint32_t version;
     Config config; // the hyperparameters of the architecture (the blueprint)
     TransformerWeights weights; // the weights of the model
     RunState state; // buffers for the "wave" of activations in the forward pass

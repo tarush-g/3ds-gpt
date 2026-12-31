@@ -204,6 +204,55 @@ void softmax(float* x, int size) {
     }
 }
 
+static inline float bf16_to_float(uint16_t value)
+{
+	uint32_t bits = (uint32_t)value << 16;
+	float result;
+	memcpy(&result, &bits, sizeof(result));
+	return result;
+}
+
+void matmul_q2(float *out, const float *x, const Q2Tensor *w, int n, int d)
+{
+	for (int i = 0; i < d; i++)
+	{
+		const uint8_t *row = w->q + i * (n / 4);
+		float small = bf16_to_float(w->metadata[i].small);
+		float large = bf16_to_float(w->metadata[i].large);
+		const float levels[4] = {-large, -small, small, large};
+		float sum = 0.0f;
+		for (int j = 0; j < n; j += 4)
+		{
+			uint8_t b = row[j / 4];
+			sum += x[j] * levels[b & 3];
+			sum += x[j + 1] * levels[(b >> 2) & 3];
+			sum += x[j + 2] * levels[(b >> 4) & 3];
+			sum += x[j + 3] * levels[b >> 6];
+		}
+		out[i] = sum;
+	}
+}
+
+void embedding_lookup(float *out, const QuantizedTensor *w, int token, int dim)
+{
+	const int8_t *row = w->q + token * dim;
+	float scale = w->s[token];
+	for (int i = 0; i < dim; i++)
+		out[i] = row[i] * scale;
+}
+
+void matmul_q8_row(float *out, const float *x, const QuantizedTensor *w, int n, int d)
+{
+	for (int i = 0; i < d; i++)
+	{
+		const int8_t *row = w->q + i * n;
+		float sum = 0.0f;
+		for (int j = 0; j < n; j++)
+			sum += x[j] * row[j];
+		out[i] = sum * w->s[i];
+	}
+}
+
 void matmul(float* xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
     // W (d,n) @ x (n,) -> xout (d,)
     // by far the most amount of time is spent inside this little function
